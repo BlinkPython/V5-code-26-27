@@ -1,4 +1,8 @@
 #include "main.h"
+#include "lemlib/api.hpp"
+#include "pros/motors.hpp"
+#include "pros/rtos.hpp"
+#include <cmath>
 
 // ===========================
 // DEVICES
@@ -7,27 +11,46 @@
 pros::Controller master(pros::E_CONTROLLER_MASTER);
 
 // Drive
-pros::MotorGroup leftDrive({1, 2, 3});
-pros::MotorGroup rightDrive({-4, -5, -6});
+pros::MotorGroup leftDrive({1, 2});
+pros::MotorGroup rightDrive({-4, -5});
 
 // Cascade
-pros::Motor lift(7);
+pros::Motor liftLeft(7);
+pros::Motor liftRight(-8);
+pros::Motor liftextra(-19);
 
-// Intake / mechanism
-pros::Motor mechanism(8);
+// Cascade rotation sensor
+pros::Rotation cascadeSensor(18);
+
+// Cascade settings
+const double MAX_CASCADE_ROTATION = 780;
+const double CLAW_LIFT_AMOUNT = 80;
+const int CLAW_LIFT_SPEED = 35;
+
+// Cascade smoothing
+int currentLiftPower = 0;
+
+const int LIFT_ACCELERATION = 127;
+const int LIFT_DECELERATION = 30;
+const int LIFT_DOWN_SPEED = 80;
+
 
 // Pneumatic claw
 pros::adi::DigitalOut claw('A');
+bool clawClosed = false;
+
+// Automatic claw lift state
+bool clawLiftActive = false;
+double clawLiftTarget = 0;
 
 // IMU
-pros::Imu imu(10);
+pros::Imu imu(17);
 
 
 // ===========================
 // LEMLIB SETUP
 // ===========================
 
-// Tracking wheels (CHANGE THESE)
 pros::Rotation verticalEncoder(11);
 pros::Rotation horizontalEncoder(12);
 
@@ -43,16 +66,14 @@ lemlib::TrackingWheel horizontalTrackingWheel(
     0
 );
 
-
 lemlib::Drivetrain drivetrain(
     &leftDrive,
     &rightDrive,
-    10.5,
+    12,
     lemlib::Omniwheel::NEW_325,
-    360,
+    333,
     2
 );
-
 
 lemlib::OdomSensors sensors(
     &verticalTrackingWheel,
@@ -62,28 +83,13 @@ lemlib::OdomSensors sensors(
     &imu
 );
 
-
 lemlib::ControllerSettings lateralController(
-    10,
-    0,
-    3,
-    3,
-    1,
-    100,
-    3
+    10, 0, 3, 3, 1, 100, 3, 8, 9
 );
-
 
 lemlib::ControllerSettings angularController(
-    2,
-    0,
-    10,
-    3,
-    1,
-    100,
-    3
+    2, 0, 10, 3, 1, 100, 3, 8, 9
 );
-
 
 lemlib::Chassis chassis(
     drivetrain,
@@ -94,58 +100,149 @@ lemlib::Chassis chassis(
 
 
 // ===========================
-// CUSTOM FUNCTIONS
+// CASCADE FUNCTIONS
 // ===========================
 
 
-// ---- CLAW ----
+void liftStop() {
+    currentLiftPower = 0;
 
-void openClaw() {
-    claw.set_value(true);
+    liftLeft.brake();
+    liftRight.brake();
+    liftextra.brake();
 }
 
-void closeClaw() {
-    claw.set_value(false);
+void liftManual(int targetPower) {
+
+    double rotation =
+        cascadeSensor.get_position() / 100.0;
+
+    // Upper safety limit
+    if (targetPower > 0 &&
+        rotation >= MAX_CASCADE_ROTATION) {
+        targetPower = 0;
+    }
+
+    // Lower safety limit
+    if (targetPower < 0 && rotation <= 0) {
+        targetPower = 0;
+    }
+
+    // Gradual acceleration and deceleration
+    int difference = targetPower - currentLiftPower;
+
+    if (difference > 0) {
+
+        currentLiftPower +=
+            std::min(difference, LIFT_ACCELERATION);
+
+    }
+    else if (difference < 0) {
+
+        currentLiftPower -=
+            std::min(-difference, LIFT_DECELERATION);
+
+    }
+
+    // Apply power
+    liftLeft.move(currentLiftPower);
+    liftRight.move(currentLiftPower);
+    liftextra.move(currentLiftPower);
 }
-
-
-// ---- CASCADE ----
 
 void liftTo(int position) {
-    lift.move_absolute(position, 100);
-}
-
-void liftManual(int power) {
-    lift.move(power);
-}
-
-void liftStop() {
-    lift.brake();
+    liftLeft.move_absolute(position, 100);
+    liftRight.move_absolute(position, 100);
+    liftextra.move_absolute(position, 100);
 }
 
 void waitLift() {
-    while(lift.is_busy()) {
+    while (
+        std::abs(liftLeft.get_actual_velocity()) > 0.5 ||
+        std::abs(liftRight.get_actual_velocity()) > 0.5 ||
+        std::abs(liftextra.get_actual_velocity()) > 0.5
+    ) {
         pros::delay(10);
     }
 }
 
 
-// ---- MECHANISM ----
+// ===========================
+// AUTOMATIC CLAW LIFT
+// ===========================
 
-void mechanismIn() {
-    mechanism.move(127);
+void startClawLift() {
+
+    double currentPosition =
+        cascadeSensor.get_position() / 100.0;
+
+    clawLiftTarget =
+        currentPosition + CLAW_LIFT_AMOUNT;
+
+    if (clawLiftTarget <= MAX_CASCADE_ROTATION) {
+        clawLiftActive = true;
+    }
+    else {
+        clawLiftActive = false;
+        liftStop();
+    }
 }
 
-void mechanismOut() {
-    mechanism.move(-127);
+void updateClawLift() {
+
+    if (!clawLiftActive) {
+        return;
+    }
+
+    double currentPosition =
+        cascadeSensor.get_position() / 100.0;
+
+    if (
+        currentPosition >= clawLiftTarget ||
+        currentPosition >= MAX_CASCADE_ROTATION
+    ) {
+        clawLiftActive = false;
+        liftStop();
+        return;
+    }
+
+    liftManual(CLAW_LIFT_SPEED);
 }
 
-void mechanismStop() {
-    mechanism.brake();
+
+// ===========================
+// CLAW FUNCTIONS
+// ===========================
+
+void toggleClaw() {
+
+    clawClosed = !clawClosed;
+    claw.set_value(clawClosed);
+
+    if (clawClosed) {
+        startClawLift();
+    }
+    else {
+        clawLiftActive = false;
+        liftStop();
+    }
+}
+
+void openClaw() {
+    clawClosed = false;
+    claw.set_value(false);
+    clawLiftActive = false;
+}
+
+void closeClaw() {
+    clawClosed = true;
+    claw.set_value(true);
 }
 
 
-// ---- DRIVE ----
+// ===========================
+// DRIVE FUNCTIONS
+// ===========================
 
 void driveTo(double x, double y) {
     chassis.moveToPoint(x, y, 2000);
@@ -160,7 +257,7 @@ void turnTo(double heading) {
 }
 
 void waitDrive() {
-    while(chassis.isInMotion()) {
+    while (chassis.isInMotion()) {
         pros::delay(10);
     }
 }
@@ -178,12 +275,9 @@ void pickupPin() {
     pros::delay(200);
 }
 
-
 void scorePin() {
 
-    // CHANGE HEIGHT VALUES LATER
     liftTo(500);
-
     waitLift();
 
     openClaw();
@@ -193,11 +287,9 @@ void scorePin() {
     liftTo(0);
 }
 
-
 void resetRobot() {
     liftTo(0);
     closeClaw();
-    mechanismStop();
 }
 
 
@@ -205,102 +297,207 @@ void resetRobot() {
 // COMPETITION FUNCTIONS
 // ===========================
 
+void on_center_button() {
+
+    static bool pressed = false;
+    pressed = !pressed;
+
+    if (pressed) {
+        pros::lcd::set_text(2, "I was pressed!");
+    }
+    else {
+        pros::lcd::clear_line(2);
+    }
+}
+
 void initialize() {
 
     pros::lcd::initialize();
+    pros::lcd::register_btn1_cb(on_center_button);
+
+liftLeft.set_brake_mode(pros::E_MOTOR_BRAKE_HOLD);
+liftRight.set_brake_mode(pros::E_MOTOR_BRAKE_HOLD);
+liftextra.set_brake_mode(pros::E_MOTOR_BRAKE_HOLD);
+
+// Drivetrain braking
+leftDrive.set_brake_mode(pros::E_MOTOR_BRAKE_COAST);
+rightDrive.set_brake_mode(pros::E_MOTOR_BRAKE_COAST);
+
+    cascadeSensor.reset_position();
 
     imu.reset();
 
-    while(imu.is_calibrating()) {
+    while (imu.is_calibrating()) {
         pros::delay(20);
     }
 
     chassis.calibrate();
 
-    pros::lcd::set_text(1,"Robot Ready");
-}
+    closeClaw();
 
+    pros::lcd::set_text(1, "Robot Ready");
+}
 
 void disabled() {
 
-}
+    std::string DisText = "imma sleep ok wait for it";
 
+    pros::lcd::initialize();
+    pros::lcd::set_text(1, DisText);
+}
 
 void competition_initialize() {
 
+    std::string CompInitText = "LOCK IN BRO";
+
+    pros::lcd::initialize();
+    pros::lcd::set_text(1, CompInitText);
 }
 
+
+int shapeJoystick(int input) {
+
+    const double LINEAR = 0.35;
+    const double EXPO = 0.65;
+    const int DEADBAND = 5;
+
+    if (std::abs(input) < DEADBAND) {
+        return 0;
+    }
+
+    double x = input / 127.0;
+
+    double shaped =
+        LINEAR * x +
+        EXPO * x * x * x;
+
+    return static_cast<int>(std::round(shaped * 127));
+}
+
+
+// ===========================
+// AUTONOMOUS
+// ===========================
 
 void autonomous() {
 
-    chassis.setPose(0,0,0);
+    // First forward movement
+    //leftDrive.move(100);
+    //rightDrive.move(90);
+    //pros::delay(500);
 
+    //liftManual(35);
+    //pros::delay(500);
 
-    pickupPin();
+    // First backward movement
+    //leftDrive.move(-100);
+    //rightDrive.move(-90);
+    //pros::delay(300);
 
-    driveTo(24,12);
+    // Second forward movement
+    //leftDrive.move(100);
+    //rightDrive.move(90);
+    //pros::delay(600);
 
-    scorePin();
+    // Second backward movement
+    // leftDrive.move(-100);
+    //rightDrive.move(-90);
+    //pros::delay(750);
 
+    // Stop
+    // leftDrive.move(0);
+    // rightDrive.move(0);
 }
+
+
+
+// ===========================
+// DRIVER CONTROL
+// ===========================
+
 
 
 void opcontrol() {
 
-    while(true) {
+    while (true) {
 
 
-        // DRIVE
+// ===========================
+// ARCADE DRIVE - REDUCED TURNING
+// ===========================
 
-        int forward = master.get_analog(
-            pros::E_CONTROLLER_ANALOG_LEFT_Y
-        );
+int forward = -master.get_analog(
+    pros::E_CONTROLLER_ANALOG_LEFT_Y
+);
 
-        int turn = master.get_analog(
-            pros::E_CONTROLLER_ANALOG_RIGHT_X
-        );
+int rawTurn = -master.get_analog(
+    pros::E_CONTROLLER_ANALOG_LEFT_X
+);
+
+// Turning sensitivity
+const double TURN_SENSITIVITY = 0.55;
+
+int turn = rawTurn * TURN_SENSITIVITY;
+
+// Arcade mixing
+int leftPower = forward + turn;
+int rightPower = forward - turn;
+
+// Clamp motor power
+leftPower = std::max(-127, std::min(127, leftPower));
+rightPower = std::max(-127, std::min(127, rightPower));
+
+// Apply power
+leftDrive.move(leftPower);
+rightDrive.move(rightPower);
 
 
-        leftDrive.move(forward + turn);
-        rightDrive.move(forward - turn);
 
+        // ===========================
+        // CASCADE MANUAL CONTROL
+        // ===========================
 
+        if (master.get_digital(pros::E_CONTROLLER_DIGITAL_R1)) {
 
-        // LIFT CONTROL
-
-        if(master.get_digital(pros::E_CONTROLLER_DIGITAL_R1)) {
+            clawLiftActive = false;
             liftManual(127);
-        }
 
-        else if(master.get_digital(pros::E_CONTROLLER_DIGITAL_R2)) {
-            liftManual(-127);
         }
+        else if (master.get_digital(pros::E_CONTROLLER_DIGITAL_R2)) {
 
+            clawLiftActive = false;
+            liftManual(-LIFT_DOWN_SPEED);
+
+        }
+        else if (clawLiftActive) {
+
+            updateClawLift();
+
+        }
         else {
-            lift.brake();
-        }
 
-
-
-        // CLAW
-
-        if(master.get_digital_new_press(
-            pros::E_CONTROLLER_DIGITAL_L1)) {
-
-            openClaw();
+            liftManual(0);
 
         }
 
 
-        if(master.get_digital_new_press(
-            pros::E_CONTROLLER_DIGITAL_L2)) {
+        // ===========================
+        // CLAW TOGGLE
+        // ===========================
 
-            closeClaw();
+        if (master.get_digital_new_press(
+            pros::E_CONTROLLER_DIGITAL_L1
+        )) {
+
+            toggleClaw();
 
         }
-
-
 
         pros::delay(20);
     }
 }
+
+
+
+
+
